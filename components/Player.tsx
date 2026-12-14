@@ -237,19 +237,77 @@ return () => {
 if (seekRafRef.current != null) cancelAnimationFrame(seekRafRef.current);
 };
 }, []);
+// Auto-hide rules (YouTube/Netflix-style): controls stay up while paused,
+// while the pointer is over them, while a menu/volume/scrub is active, or
+// while a finger is down. Otherwise they fade after a comfortable delay
+// (longer on touch screens, where reaching for a button takes longer).
+const holdControlsRef = useRef({ hover: false, touch: false, menu: false, scrub: false });
+const isTouchDevice = () =>
+typeof window !== "undefined" && window.matchMedia("(pointer: coarse)").matches;
 const resetHideTimer = useCallback(() => {
 setShowControls(true);
 if (hideTimer.current) clearTimeout(hideTimer.current);
+const delay = isTouchDevice() ? 5000 : 3500;
 hideTimer.current = setTimeout(() => {
+const h = holdControlsRef.current;
+if (h.hover || h.touch || h.menu || h.scrub) {
+// Something is still being used — check again shortly instead of hiding.
+resetHideTimerRef.current();
+return;
+}
 if (!videoRef.current?.paused) setShowControls(false);
-}, 2800);
+}, delay);
 }, []);
+const resetHideTimerRef = useRef<() => void>(() => {});
+resetHideTimerRef.current = resetHideTimer;
 useEffect(() => {
 resetHideTimer();
 return () => {
 if (hideTimer.current) clearTimeout(hideTimer.current);
 };
 }, [resetHideTimer]);
+// Keep "menu open" hold in sync, and restart the countdown whenever a
+// menu closes or playback state changes so controls never vanish mid-use.
+useEffect(() => {
+holdControlsRef.current.menu = audioMenuOpen || subtitleMenuOpen || showShortcuts;
+resetHideTimer();
+}, [audioMenuOpen, subtitleMenuOpen, showShortcuts, playing, resetHideTimer]);
+// Any key press or fullscreen change wakes the controls.
+useEffect(() => {
+const wake = () => resetHideTimer();
+window.addEventListener("keydown", wake);
+document.addEventListener("fullscreenchange", wake);
+return () => {
+window.removeEventListener("keydown", wake);
+document.removeEventListener("fullscreenchange", wake);
+};
+}, [resetHideTimer]);
+// Props spread onto the top bar and bottom bar so interacting with ANY
+// control (which stops click bubbling) still keeps the bars alive.
+const barHoldProps = {
+onMouseEnter: () => {
+holdControlsRef.current.hover = true;
+resetHideTimer();
+},
+onMouseLeave: () => {
+holdControlsRef.current.hover = false;
+resetHideTimer();
+},
+onPointerDownCapture: (e: React.PointerEvent) => {
+if (e.pointerType !== "mouse") holdControlsRef.current.touch = true;
+resetHideTimer();
+},
+onPointerUpCapture: () => {
+holdControlsRef.current.touch = false;
+resetHideTimer();
+},
+onPointerCancelCapture: () => {
+holdControlsRef.current.touch = false;
+},
+onPointerMove: resetHideTimer,
+onFocusCapture: resetHideTimer,
+onChangeCapture: resetHideTimer,
+};
 // Close the audio-language menu on any click outside it (standard
 // popover behavior) rather than leaving it open until something else
 // happens to re-render the component.
@@ -297,13 +355,21 @@ const rect = e.currentTarget.getBoundingClientRect();
 // tap on a real button would). Desktop/mouse is untouched — coarse
 // pointer detection means this whole branch never applies there.
 const isTouch = typeof window !== "undefined" && window.matchMedia("(pointer: coarse)").matches;
-const firstTouchRevealOnly = isTouch && !showControls;
+const touchToggle = isTouch;
+const wasVisible = showControls;
 pendingClicks.current += 1;
 if (pendingClicks.current === 1) {
 clickTimer.current = setTimeout(() => {
 if (pendingClicks.current === 1) {
-if (firstTouchRevealOnly) {
+if (touchToggle) {
+// Mobile: single tap toggles the controls; play/pause lives on the
+// big center button and the bottom bar. Double-tap still seeks.
+if (wasVisible && !videoRef.current?.paused) {
+if (hideTimer.current) clearTimeout(hideTimer.current);
+setShowControls(false);
+} else {
 resetHideTimer();
+}
 } else {
 handleVideoClick();
 }
@@ -358,6 +424,7 @@ setHoverPct(null);
 // Keep controls fully visible for the whole drag — don't let the
 // auto-hide timer fire mid-scrub.
 setShowControls(true);
+holdControlsRef.current.scrub = true;
 if (hideTimer.current) clearTimeout(hideTimer.current);
 const p = pctFromClientX(e.clientX);
 setDragPct(p);
@@ -384,6 +451,7 @@ setCurrent(v.currentTime);
 }
 }
 setScrubbing(false);
+holdControlsRef.current.scrub = false;
 setDragPct(null);
 resetHideTimer();
 }
@@ -540,9 +608,15 @@ const pct = duration ? (current / duration) * 100 : 0;
 return (
 <div
 ref={playerRootRef}
-className="fixed inset-0 z-50 bg-black flex flex-col"
+className={`fixed inset-0 z-50 bg-black flex flex-col ${
+!showControls && playing ? "cursor-none" : ""
+}`}
 onMouseMove={resetHideTimer}
-onClick={resetHideTimer}
+onClick={(e) => {
+// Taps on the video area are handled by handleVideoAreaClick (which
+// may deliberately hide controls); don't undo that here.
+if (e.target === e.currentTarget) resetHideTimer();
+}}
 >
 <div
 className="relative flex-1 flex items-center justify-center overflow-hidden"
@@ -642,7 +716,11 @@ video's own click-to-toggle-play/double-click-to-seek behavior,
 fighting with whatever the button itself just did. */}
 {/* Top bar */}
 <div
-onClick={(e) => e.stopPropagation()}
+{...barHoldProps}
+onClick={(e) => {
+e.stopPropagation();
+resetHideTimer();
+}}
 className={`absolute top-0 left-0 right-0 flex items-start justify-between p-4 sm:p-6 bg-gradient-to-b from-black/80 to-transparent transition-opacity duration-300 ${
 showControls ? "opacity-100" : "opacity-0 pointer-events-none"
 }`}
@@ -706,14 +784,20 @@ className="absolute top-16 right-4 sm:right-6 z-10 w-64 rounded-lg bg-black/90 b
 </div>
 )}
 {/* Center play/pause tap target */}
-{!playing && showControls && (
+{(!playing || isTouchDevice()) && (
 <button
-onClick={togglePlay}
-className="absolute inset-0 m-auto w-16 h-16 rounded-full bg-black/50 flex items-center justify-center focus-ring"
-aria-label="Play"
+onClick={(e) => {
+e.stopPropagation();
+togglePlay();
+resetHideTimer();
+}}
+className={`absolute inset-0 m-auto w-16 h-16 rounded-full bg-black/50 flex items-center justify-center focus-ring transition-opacity duration-300 ${
+showControls ? "opacity-100" : "opacity-0 pointer-events-none"
+}`}
+aria-label={playing ? "Pause" : "Play"}
 >
 <svg width="26" height="26" viewBox="0 0 24 24" fill="#fff">
-<path d="M8 5v14l11-7z" />
+{playing ? <path d="M7 5h4v14H7zM13 5h4v14h-4z" /> : <path d="M8 5v14l11-7z" />}
 </svg>
 </button>
 )}
@@ -745,8 +829,12 @@ title="Dismiss"
 )}
 {/* Bottom controls */}
 <div
-onClick={(e) => e.stopPropagation()}
-className={`absolute bottom-0 left-0 right-0 px-4 sm:px-6 pb-4 sm:pb-5 pt-10 bg-gradient-to-t from-black/90 to-transparent transition-opacity duration-300 ${
+{...barHoldProps}
+onClick={(e) => {
+e.stopPropagation();
+resetHideTimer();
+}}
+className={`absolute bottom-0 left-0 right-0 px-4 sm:px-6 pb-[max(1rem,env(safe-area-inset-bottom))] sm:pb-5 pt-10 bg-gradient-to-t from-black/90 to-transparent transition-opacity duration-300 ${
 showControls ? "opacity-100" : "opacity-0 pointer-events-none"
 }`}
 >
